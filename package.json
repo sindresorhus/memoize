@@ -5,11 +5,7 @@
 	"license": "MIT",
 	"repository": "sindresorhus/memoize",
 	"funding": "https://github.com/sindresorhus/memoize?sponsor=1",
-	"author": {
-		"name": "Sindre Sorhus",
-		"email": "sindresorhus@gmail.com",
-		"url": "https://sindresorhus.com"
-	},
+	"author": "Sindre Sorhus <sindresorhus@gmail.com> (https://sindresorhus.com)",
 	"type": "module",
 	"exports": {
 		"types": "./distribution/index.d.ts",
@@ -20,7 +16,7 @@
 		"node": ">=22"
 	},
 	"scripts": {
-		"test": "xo && ava && npm run build && tsd --typings distribution/index.d.ts",
+		"test": "xo && tsx --test --expose-gc --test-timeout=300000 && npm run build && nz",
 		"build": "del-cli distribution && tsc",
 		"prepack": "npm run build"
 	},
@@ -28,7 +24,6 @@
 		"distribution"
 	],
 	"keywords": [
-		"memoize",
 		"function",
 		"mem",
 		"memoization",
@@ -46,26 +41,13 @@
 	"devDependencies": {
 		"@sindresorhus/tsconfig": "^8.1.0",
 		"@types/serialize-javascript": "^5.0.4",
-		"ava": "^7.0.0",
+		"@typescript/native": "npm:typescript@^7.0.2",
 		"del-cli": "^7.0.0",
-		"delay": "^7.0.0",
-		"serialize-javascript": "^7.0.4",
-		"tsd": "^0.33.0",
-		"tsimp": "^2.0.12",
-		"xo": "^2.0.2"
-	},
-	"ava": {
-		"timeout": "1m",
-		"extensions": {
-			"ts": "module"
-		},
-		"nodeArguments": [
-			"--import=tsimp"
-		],
-		"workerThreads": false,
-		"environmentVariables": {
-			"TSIMP_DIAG": "ignore"
-		}
+		"nz": "^0.1.0",
+		"serialize-javascript": "^7.1.2",
+		"tsx": "^4.20.6",
+		"typescript": "^6.0.3",
+		"xo": "^5.0.1"
 	},
 	"xo": {
 		"rules": {

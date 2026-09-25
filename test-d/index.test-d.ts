@@ -1,24 +1,28 @@
-import {expectType} from 'tsd';
+/* eslint-disable unicorn/consistent-boolean-name -- This file declares boolean-returning functions with neutral names on purpose, so the memoized types can be checked. */
+import {expectTypeOf, expectError} from 'nz';
 import memoize, {memoizeClear, memoizeDecorator, memoizeIsCached} from '../index.js';
 
 // eslint-disable-next-line unicorn/prefer-native-coercion-functions -- Required `string` type
 const function_ = (text: string) => Boolean(text);
 
 const memoized = memoize(function_);
-expectType<typeof function_>(memoized);
-expectType<boolean>(memoizeIsCached(memoized, 'test'));
+expectTypeOf(memoized).toBe<typeof function_>();
+expectTypeOf(memoizeIsCached(memoized, 'test')).toBe<boolean>();
 
-expectType<typeof function_>(memoize(function_, {maxAge: 1}));
-expectType<typeof function_>(memoize(function_, {cacheKey: ([firstArgument]: [string]) => firstArgument}));
-expectType<typeof function_>(memoize(function_, {
+expectTypeOf(memoize(function_, {maxAge: 1})).toBe<typeof function_>();
+expectTypeOf(memoize(function_, {maxAge: text => text.length > 0 ? 1000 : undefined})).toBe<typeof function_>();
+expectTypeOf(memoize(function_, {cacheKey: ([firstArgument]: [string]) => firstArgument})).toBe<typeof function_>();
+expectTypeOf(memoize(function_, {
 	// The cacheKey returns an array. This isn't deduplicated by a regular Map, but it's valid. The correct solution would be to use ManyKeysMap to deduplicate it correctly
 	cacheKey: (arguments_: [string]) => arguments_,
 	cache: new Map<[string], {data: boolean; maxAge: number}>(),
-}));
+})).toBe<typeof function_>();
 // The `firstArgument` of `fn` is of type `string`, so it's used
-expectType<typeof function_>(memoize(function_, {cache: new Map<string, {data: boolean; maxAge: number}>()}));
+expectTypeOf(memoize(function_, {cache: new Map<string, {data: boolean; maxAge: number}>()})).toBe<typeof function_>();
 
-/* Overloaded function tests */
+/**
+Overloaded function tests.
+*/
 function overloadedFunction(parameter: false): false;
 function overloadedFunction(parameter: true): true;
 function overloadedFunction(parameter: boolean): boolean {
@@ -27,9 +31,9 @@ function overloadedFunction(parameter: boolean): boolean {
 
 const memoizedOverloaded = memoize(overloadedFunction);
 // For overloaded functions, the isMemoized method uses the last overload signature
-expectType<true>(memoizedOverloaded(true));
-expectType<false>(memoizedOverloaded(false));
-expectType<boolean>(memoizeIsCached(memoizedOverloaded, true));
+expectTypeOf(memoizedOverloaded(true)).toBe<true>();
+expectTypeOf(memoizedOverloaded(false)).toBe<false>();
+expectTypeOf(memoizeIsCached(memoizedOverloaded, true)).toBe<boolean>();
 
 memoizeClear(function_);
 
@@ -38,44 +42,58 @@ memoizeClear(function_);
 // eslint-disable-next-line unicorn/prefer-native-coercion-functions -- Required `string` type
 memoize((text: string) => Boolean(text), {
 	cacheKey(arguments_) {
-		expectType<[string]>(arguments_);
+		expectTypeOf(arguments_).toBe<[string]>();
 	},
 });
 
 memoize(() => 1, {
 	cacheKey(arguments_) {
-		expectType<[]>(arguments_); // eslint-disable-line @typescript-eslint/no-restricted-types
+		expectTypeOf(arguments_).toBe<[]>(); // eslint-disable-line @typescript-eslint/no-restricted-types
 	},
 });
 
 // Ensures that the various cache functions infer their arguments type from the return type of `cacheKey`
 memoize((_arguments: {key: string}) => 1, {
 	cacheKey(arguments_: [{key: string}]) {
-		expectType<[{key: string}]>(arguments_);
+		expectTypeOf(arguments_).toBe<[{key: string}]>();
 		return new Date();
 	},
 	cache: {
 		get(key) {
-			expectType<Date>(key);
+			expectTypeOf(key).toBe<Date>();
 
 			return {
 				data: 5,
 				maxAge: 2,
 			};
 		},
+		peek(key) {
+			expectTypeOf(key).toBe<Date>();
+			return undefined;
+		},
 		set(key, data) {
-			expectType<Date>(key);
-			expectType<{data: number; maxAge: number}>(data);
+			expectTypeOf(key).toBe<Date>();
+			expectTypeOf(data).toBe<{data: number; maxAge: number}>();
 		},
 		delete(key) {
-			expectType<Date>(key);
+			expectTypeOf(key).toBe<Date>();
 		},
 		clear: () => undefined,
 	},
 });
 
 class DecoratedClass {
+	@memoizeDecorator()
+	static staticMethod(text: string) {
+		return text;
+	}
+
 	value = 'value';
+
+	@memoizeDecorator()
+	get #privateGetter() {
+		return this.value;
+	}
 
 	@memoizeDecorator()
 	method(text: string) {
@@ -83,17 +101,18 @@ class DecoratedClass {
 	}
 
 	@memoizeDecorator()
-	static staticMethod(text: string) {
-		return text;
-	}
-
-	@memoizeDecorator()
 	get getter() {
-		return this.value;
+		return this.#privateGetter;
 	}
 }
 
 const decorated = new DecoratedClass();
-expectType<string>(decorated.method('test'));
-expectType<string>(DecoratedClass.staticMethod('test'));
-expectType<string>(decorated.getter);
+expectTypeOf(decorated.method('test')).toBe<string>();
+expectTypeOf(DecoratedClass.staticMethod('test')).toBe<string>();
+expectTypeOf(decorated.getter).toBe<string>();
+
+// A decorated member is memoized per receiver, so it cannot take a shared cache.
+expectError(memoizeDecorator({cache: new Map()}));
+expectError(memoizeDecorator({maxAge: 1000, cache: new Map()}));
+const decoratorOptionsWithCache = {maxAge: 1000, cache: new Map()};
+expectError(memoizeDecorator(decoratorOptionsWithCache));

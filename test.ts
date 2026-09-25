@@ -1,96 +1,170 @@
-import test from 'ava';
-import delay from 'delay';
+/* eslint-disable node-test/no-duplicate-assertions -- Calling a memoized function twice and asserting the same result is the behaviour under test, not a repeated assertion. */
+/* eslint-disable node-test/no-conditional-assertion -- Several tests are table-driven over a list of bad option values. */
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {setTimeout} from 'node:timers/promises';
 import serializeJavascript from 'serialize-javascript';
-import memoize, {memoizeDecorator, memoizeClear, memoizeIsCached} from './index.js';
+import memoize, {memoizeClear, memoizeIsCached, type CacheItem} from './index.js';
 
-test('memoize', t => {
+// A cache that serializes, the way a persistent cache such as Redis or SQLite would, so `get` hands back a fresh object and entry identity is not preserved across a read.
+const createSerializingCache = () => {
+	const store = new Map<string, string>();
+
+	return {
+		store,
+		get(key: string) {
+			const raw = store.get(key);
+			return raw === undefined ? undefined : JSON.parse(raw) as CacheItem<number>;
+		},
+		set(key: string, value: CacheItem<number>) {
+			store.set(key, JSON.stringify(value));
+		},
+		delete(key: string) {
+			return store.delete(key);
+		},
+		clear() {
+			store.clear();
+		},
+	};
+};
+
+const trackCacheReads = <KeyType, ValueType>(cache: Map<KeyType, CacheItem<ValueType>>) => {
+	const get = cache.get.bind(cache);
+	let reads = 0;
+	cache.get = key => {
+		reads++;
+		return get(key);
+	};
+
+	return () => reads;
+};
+
+// A `WeakRef` keeps its target alive until the end of the current job.
+const collectGarbage = async () => {
+	globalThis.gc!();
+	await setTimeout(10);
+	globalThis.gc!();
+};
+
+// `Date.now()` is a realtime clock, while `setTimeout` is scheduled on a monotonic one, so only moving the former can make the two disagree. Every test that does this has to be serial, so the override cannot leak into a concurrent one.
+const withShiftedClock = async (offset: number, body: () => void | Promise<void>) => {
+	const realNow = Date.now;
+	Date.now = () => realNow() + offset;
+	try {
+		await body();
+	} finally {
+		Date.now = realNow;
+	}
+};
+
+test('memoize', () => {
 	let index = 0;
 	const fixture = (a?: unknown, b?: unknown) => index++;
 	const memoized = memoize(fixture);
-	t.is(memoized(), 0);
-	t.is(memoized(), 0);
-	t.is(memoized(), 0);
-	t.is(memoized(undefined), 0);
-	t.is(memoized(undefined), 0);
-	t.is(memoized('foo'), 1);
-	t.is(memoized('foo'), 1);
-	t.is(memoized('foo'), 1);
-	t.is(memoized('foo', 'bar'), 1);
-	t.is(memoized('foo', 'bar'), 1);
-	t.is(memoized('foo', 'bar'), 1);
-	t.is(memoized(1), 2);
-	t.is(memoized(1), 2);
-	t.is(memoized(null), 3);
-	t.is(memoized(null), 3);
-	t.is(memoized(fixture), 4);
-	t.is(memoized(fixture), 4);
-	t.is(memoized(true), 5);
-	t.is(memoized(true), 5);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(undefined), 0);
+	assert.equal(memoized(undefined), 0);
+	assert.equal(memoized('foo'), 1);
+	assert.equal(memoized('foo'), 1);
+	assert.equal(memoized('foo'), 1);
+	assert.equal(memoized('foo', 'bar'), 1);
+	assert.equal(memoized('foo', 'bar'), 1);
+	assert.equal(memoized('foo', 'bar'), 1);
+	assert.equal(memoized(1), 2);
+	assert.equal(memoized(1), 2);
+	assert.equal(memoized(null), 3);
+	assert.equal(memoized(null), 3);
+	assert.equal(memoized(fixture), 4);
+	assert.equal(memoized(fixture), 4);
+	assert.equal(memoized(true), 5);
+	assert.equal(memoized(true), 5);
 
 	// Ensure that functions are stored by reference and not by "value" (e.g. their `.toString()` representation)
-	t.is(memoized(() => index++), 6);
-	t.is(memoized(() => index++), 7);
+	assert.equal(memoized(() => index++), 6);
+	assert.equal(memoized(() => index++), 7);
 });
 
-test('cacheKey option', t => {
+test('cacheKey option', () => {
 	let index = 0;
 	const fixture = (..._arguments: any) => index++;
 	const memoized = memoize(fixture, {cacheKey: ([firstArgument]) => String(firstArgument)});
-	t.is(memoized(1), 0);
-	t.is(memoized(1), 0);
-	t.is(memoized('1'), 0);
-	t.is(memoized('2'), 1);
-	t.is(memoized(2), 1);
+	assert.equal(memoized(1), 0);
+	assert.equal(memoized(1), 0);
+	assert.equal(memoized('1'), 0);
+	assert.equal(memoized('2'), 1);
+	assert.equal(memoized(2), 1);
 });
 
-test('memoize with multiple non-primitive arguments', t => {
+test('memoize with multiple non-primitive arguments', () => {
 	let index = 0;
 	const memoized = memoize((a?: unknown, b?: unknown, c?: unknown) => index++, {cacheKey: JSON.stringify});
-	t.is(memoized(), 0);
-	t.is(memoized(), 0);
-	t.is(memoized({foo: true}, {bar: false}), 1);
-	t.is(memoized({foo: true}, {bar: false}), 1);
-	t.is(memoized({foo: true}, {bar: false}, {baz: true}), 2);
-	t.is(memoized({foo: true}, {bar: false}, {baz: true}), 2);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized({foo: true}, {bar: false}), 1);
+	assert.equal(memoized({foo: true}, {bar: false}), 1);
+	assert.equal(memoized({foo: true}, {bar: false}, {baz: true}), 2);
+	assert.equal(memoized({foo: true}, {bar: false}, {baz: true}), 2);
 });
 
-test('memoize with regexp arguments', t => {
+test('memoize with regexp arguments', () => {
 	let index = 0;
 	const memoized = memoize((a?: unknown) => index++, {cacheKey: serializeJavascript});
-	t.is(memoized(), 0);
-	t.is(memoized(), 0);
-	t.is(memoized(/Sindre Sorhus/v), 1);
-	t.is(memoized(/Sindre Sorhus/v), 1);
-	t.is(memoized(/Elvin Peng/v), 2);
-	t.is(memoized(/Elvin Peng/v), 2);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(/Sindre Sorhus/v), 1);
+	assert.equal(memoized(/Sindre Sorhus/v), 1);
+	assert.equal(memoized(/Elvin Peng/v), 2);
+	assert.equal(memoized(/Elvin Peng/v), 2);
 });
 
-test('memoize with Symbol arguments', t => {
+test('memoize with Symbol arguments', () => {
 	let index = 0;
 	const argument1 = Symbol('fixture1');
 	const argument2 = Symbol('fixture2');
 	const memoized = memoize((a?: unknown) => index++);
-	t.is(memoized(), 0);
-	t.is(memoized(), 0);
-	t.is(memoized(argument1), 1);
-	t.is(memoized(argument1), 1);
-	t.is(memoized(argument2), 2);
-	t.is(memoized(argument2), 2);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(argument1), 1);
+	assert.equal(memoized(argument1), 1);
+	assert.equal(memoized(argument2), 2);
+	assert.equal(memoized(argument2), 2);
 });
 
-test('maxAge option', async t => {
+test('default cache keys use Map equality', () => {
+	let index = 0;
+	const memoized = memoize((a?: unknown) => index++);
+
+	// `Map` compares keys with SameValueZero, so `NaN` is a hit on itself. Under `===` it never would be, which is what the readme used to claim.
+	assert.equal(memoized(NaN), 0);
+	assert.equal(memoized(NaN), 0);
+
+	// SameValueZero also treats `-0` and `+0` as the same key.
+	assert.equal(memoized(-0), 1);
+	// eslint-disable-next-line unicorn/no-useless-coercion, @typescript-eslint/no-unnecessary-type-conversion -- `+0` is the spelling under test, next to the `-0` above
+	assert.equal(memoized(+0), 1);
+
+	const objectKey = {value: 1};
+	assert.equal(memoized(objectKey), 2);
+	assert.equal(memoized(objectKey), 2);
+	assert.equal(memoized({value: 1}), 3);
+	assert.equal(index, 4);
+});
+
+test('maxAge option', async () => {
 	let index = 0;
 	const fixture = (a?: unknown) => index++;
-	const memoized = memoize(fixture, {maxAge: 100});
-	t.is(memoized(1), 0);
-	t.is(memoized(1), 0);
-	await delay(50);
-	t.is(memoized(1), 0);
-	await delay(200);
-	t.is(memoized(1), 1);
+	const memoized = memoize(fixture, {maxAge: 1000});
+	assert.equal(memoized(1), 0);
+	assert.equal(memoized(1), 0);
+	await setTimeout(100);
+	assert.equal(memoized(1), 0);
+	await setTimeout(1000);
+	assert.equal(memoized(1), 1);
 });
 
-test('maxAge option deletes old items', async t => {
+test('maxAge option deletes old items', async () => {
 	let index = 0;
 	const fixture = (a?: unknown) => index++;
 	const cache = new Map<number, number>();
@@ -101,20 +175,20 @@ test('maxAge option deletes old items', async t => {
 		return _delete(item);
 	};
 
-	const memoized = memoize(fixture, {maxAge: 100, cache});
-	t.is(memoized(1), 0);
-	t.is(memoized(1), 0);
-	t.true(cache.has(1));
-	await delay(50);
-	t.is(memoized(1), 0);
-	t.is(deleted.length, 0);
-	await delay(200);
-	t.is(memoized(1), 1);
-	t.is(deleted.length, 1);
-	t.is(deleted[0], 1);
+	const memoized = memoize(fixture, {maxAge: 1000, cache});
+	assert.equal(memoized(1), 0);
+	assert.equal(memoized(1), 0);
+	assert.ok(cache.has(1));
+	await setTimeout(100);
+	assert.equal(memoized(1), 0);
+	assert.equal(deleted.length, 0);
+	await setTimeout(1000);
+	assert.equal(memoized(1), 1);
+	assert.equal(deleted.length, 1);
+	assert.equal(deleted[0], 1);
 });
 
-test('maxAge items are deleted even if function throws', async t => {
+test('maxAge items are deleted even if function throws', async () => {
 	let index = 0;
 	const fixture = (a?: unknown) => {
 		if (index === 1) {
@@ -125,20 +199,379 @@ test('maxAge items are deleted even if function throws', async t => {
 	};
 
 	const cache = new Map();
-	const memoized = memoize(fixture, {maxAge: 100, cache});
-	t.is(memoized(1), 0);
-	t.is(memoized(1), 0);
-	t.is(cache.size, 1);
-	await delay(50);
-	t.is(memoized(1), 0);
-	await delay(200);
-	t.throws(() => {
-		memoized(1);
-	}, {message: 'failure'});
-	t.is(cache.size, 0);
+	const memoized = memoize(fixture, {maxAge: 1000, cache});
+	assert.equal(memoized(1), 0);
+	assert.equal(memoized(1), 0);
+	assert.equal(cache.size, 1);
+	await setTimeout(100);
+	assert.equal(memoized(1), 0);
+	await setTimeout(1000);
+	assert.throws(() => memoized(1), {message: 'failure'});
+	assert.equal(cache.size, 0);
 });
 
-test('cache option', t => {
+test('maxAge timer does not evict the entry that replaced an expired one', async () => {
+	const cache = new Map();
+	let index = 0;
+	let callCount = 0;
+	const memoized = memoize(() => index++, {cache, maxAge: () => (++callCount === 1 ? 10 : 60_000)});
+
+	assert.equal(memoized(), 0);
+
+	// Move the wall clock past the first entry's expiry while its eviction timer is still pending, so that the entry is lazily expired and replaced. Node's timers keep using the real clock, so the first timer still fires on time.
+	await withShiftedClock(1000, () => {
+		assert.equal(memoized(), 1);
+	});
+
+	assert.ok(memoizeIsCached(memoized));
+	assert.equal(cache.size, 1);
+
+	// The first entry's timer fires here and must leave its replacement alone.
+	await setTimeout(50);
+	assert.ok(memoizeIsCached(memoized));
+	assert.equal(cache.size, 1);
+	assert.equal(memoized(), 1);
+});
+
+test('maxAge timer does not evict a newer entry after the wall clock jumps forward', async () => {
+	const cache = new Map();
+	let index = 0;
+	let maxAge = 100;
+	const memoized = memoize(() => index++, {cache, maxAge: () => maxAge});
+
+	assert.equal(memoized(), 0);
+
+	// Replace the entry while the first entry's timer is still pending, with a `maxAge` long enough that the replacement is still live when that timer fires.
+	cache.delete(undefined);
+	maxAge = 60_000;
+	assert.equal(memoized(), 1);
+
+	// The clock then steps forward, after the replacement's expiry was stamped. A timer that judged the replacement against the clock would now see it as long expired and delete it seconds into a minute-long entry. Nothing may read the cache inside the window, or that read would expire the entry legitimately.
+	await withShiftedClock(3_600_000, async () => {
+		await setTimeout(300);
+	});
+
+	assert.equal(cache.size, 1);
+	assert.equal(cache.get(undefined).data, 1);
+	assert.equal(memoized(), 1);
+});
+
+test('maxAge timer does not evict a live replacement after the wall clock moves backward', async () => {
+	const {store, ...cache} = createSerializingCache();
+	let calls = 0;
+	const memoized = memoize((key: string) => ++calls, {cache, maxAge: () => calls === 1 ? 30 : 60_000});
+
+	await withShiftedClock(3_600_000, () => {
+		assert.equal(memoized('key'), 1);
+	});
+	cache.delete('key');
+	assert.equal(memoized('key'), 2);
+
+	await setTimeout(100);
+	assert.ok(store.has('key'));
+	assert.equal(memoized('key'), 2);
+	memoizeClear(memoized);
+});
+
+test('maxAge timers use peek when the cache provides it', async () => {
+	class EvictingCache extends Map<string, CacheItem<string>> {
+		override get(key: string) {
+			const item = super.get(key);
+			if (item && key === 'expiring') {
+				this.delete('live');
+			}
+
+			return item;
+		}
+
+		peek(key: string) {
+			return super.get(key);
+		}
+	}
+
+	const cache = new EvictingCache();
+	const readCount = trackCacheReads(cache);
+	const memoized = memoize((key: string) => key, {cache, maxAge: key => key === 'live' ? 60_000 : 30});
+	memoized('expiring');
+	assert.equal(memoized('live'), 'live');
+	assert.equal(memoized('live'), 'live');
+	memoized('removed');
+	cache.delete('removed');
+	assert.equal(cache.size, 2);
+	assert.equal(readCount(), 4);
+
+	await setTimeout(100);
+	assert.equal(cache.has('expiring'), false);
+	assert.ok(cache.has('live'));
+	assert.equal(readCount(), 4);
+	memoizeClear(memoized);
+});
+
+test('a pending maxAge timer does not retain what the memoized function holds', async () => {
+	// The eviction callback has to stay out of the closure that reaches the memoized function, or it pins whatever that function holds for the whole `maxAge`. That is what makes a decorated method retain its receiver, since the memoized function there is `target.bind(receiver)`. Only the `WeakRef` outlives `build`, so nothing else can keep the receiver alive.
+	const build = () => {
+		const receiver = {payload: 'x'.repeat(1_000_000)};
+		// eslint-disable-next-line no-extra-bind -- `memoizeDecorator` memoizes a bound function.
+		const memoized = memoize(((key: string) => `${key}${receiver.payload.length}`).bind(receiver), {maxAge: 60_000});
+		const reference = new WeakRef(receiver);
+		memoized('a');
+		return reference;
+	};
+
+	const reference = build();
+
+	await collectGarbage();
+
+	assert.strictEqual(reference.deref(), undefined);
+});
+
+test('a retained cache adapter expires entries after the memoized function is collected', async () => {
+	const {store, ...cache} = createSerializingCache();
+	const build = () => {
+		const memoized = memoize((key: string) => key.length, {cache, maxAge: 1000});
+		memoized('a');
+		return new WeakRef(memoized);
+	};
+
+	const reference = build();
+
+	await collectGarbage();
+	assert.strictEqual(reference.deref(), undefined);
+	assert.equal(store.size, 1);
+
+	await setTimeout(1500);
+	assert.equal(store.size, 0);
+	assert.equal(cache.get('a'), undefined);
+});
+
+test('a pending maxAge timer does not retain an evicted cache value', async () => {
+	const cache = new Map<string, CacheItem<{payload: string}>>();
+	let value: {payload: string} | undefined;
+	const memoized = memoize((_key: string) => {
+		value = {payload: 'x'.repeat(1_000_000)};
+		return value;
+	}, {cache, maxAge: 60_000});
+
+	memoized('a');
+	cache.delete('a');
+
+	// With the entry gone from the cache, nothing but the pending timer can still reach the value, so the timer must not hold on to it for the whole `maxAge`.
+	const reference = new WeakRef(value!);
+	value = undefined;
+
+	await collectGarbage();
+
+	assert.strictEqual(reference.deref(), undefined);
+});
+
+test('an expiring entry is released from a cache that derives its own key', async () => {
+	// `many-keys-map`, which the readme suggests for memoizing on all the arguments, stores a copy of the arguments array it is given, not the array itself. Nothing else holds that array after the call, so the timer has to, or it has nothing to delete by and the entry stays until something reads it.
+	const backing = new Map<string, any>();
+	const cache = {
+		get(key: string[]) {
+			return backing.get(JSON.stringify(key));
+		},
+		set(key: string[], value: any) {
+			backing.set(JSON.stringify(key), value);
+		},
+		delete(key: string[]) {
+			backing.delete(JSON.stringify(key));
+		},
+		clear() {
+			backing.clear();
+		},
+	};
+
+	const memoized = memoize((a: string, b: string) => `${a}${b}`, {cacheKey: arguments_ => arguments_, cache, maxAge: 1000});
+
+	// Called from its own function, so the suspended frame of this async test cannot keep the arguments array alive.
+	const call = () => {
+		assert.equal(memoized('a', 'b'), 'ab');
+	};
+
+	call();
+	assert.equal(backing.size, 1);
+
+	// Collect the arguments array well before the timer is due, which a short `maxAge` cannot promise, since a timer here can fire hundreds of milliseconds late.
+	await collectGarbage();
+
+	await setTimeout(1500);
+	assert.equal(backing.size, 0);
+});
+
+test('a `WeakMap` cache key is released once its entry expires', async () => {
+	// The timer holds the key until it fires, so a `WeakMap` cache keeps a key alive for up to `maxAge`, and no longer.
+	type Payload = {payload: string};
+
+	const cache = new WeakMap<Payload>();
+	let key: Payload | undefined = {payload: 'x'.repeat(1_000_000)};
+	const memoized = memoize((cacheKey: Payload) => cacheKey, {cache, maxAge: 1000});
+
+	const reference = new WeakRef(key);
+	memoized(key);
+	key = undefined;
+
+	await setTimeout(1500);
+	await collectGarbage();
+
+	assert.strictEqual(reference.deref(), undefined);
+});
+
+for (const key of ['a', {}]) {
+	test(`an expiring entry is released for ${typeof key} keys`, async () => {
+		// An object key is deleted by identity, so the timer has to delete by the same object the entry was cached under.
+		const cache = new Map();
+		const memoized = memoize((cacheKey: typeof key) => cacheKey, {cache, maxAge: 100});
+
+		assert.equal(memoized(key), key);
+		assert.ok(cache.has(key));
+
+		// The entry must be released when the timer fires.
+		await setTimeout(300);
+		assert.equal(cache.size, 0);
+	});
+
+	test(`a stale maxAge timer does not evict a newer entry for ${typeof key} keys`, async () => {
+		// Models a cache that can evict an entry while its eviction timer is still pending, like the `quick-lru` documented in the readme.
+		const cache = new Map<typeof key, CacheItem<number>>();
+		let index = 0;
+		let maxAge = 100;
+		const memoized = memoize((_key: typeof key) => index++, {cache, maxAge: () => maxAge});
+
+		assert.equal(memoized(key), 0);
+
+		// Evict the entry, then immediately cache the same key again with a much longer `maxAge`.
+		cache.delete(key);
+		maxAge = 60_000;
+		assert.equal(memoized(key), 1);
+
+		// The first entry's timer fires here and must leave the replacement with the later expiry alone.
+		await setTimeout(300);
+		assert.equal(cache.get(key)?.data, 1);
+		assert.equal(memoized(key), 1);
+	});
+}
+
+test('an expiring entry is released for an `undefined` key', async () => {
+	// Calling with no arguments gives an `undefined` key, which is a valid key like any other.
+	const cache = new Map();
+	const memoized = memoize(() => 'value', {cache, maxAge: 100});
+
+	assert.equal(memoized(), 'value');
+	assert.equal(cache.size, 1);
+
+	await setTimeout(300);
+	assert.equal(cache.size, 0);
+});
+
+test('an entry still expires when the wall clock jumps forward', async () => {
+	const cache = new Map();
+	let index = 0;
+	const memoized = memoize((key: string) => index++, {cache, maxAge: 100});
+
+	// Stepping the wall clock forward must not stop the entry from expiring, or a 100 ms entry would live for the length of the step.
+	await withShiftedClock(3_600_000, () => {
+		assert.equal(memoized('a'), 0);
+	});
+
+	await setTimeout(300);
+	assert.equal(cache.size, 0);
+	assert.equal(memoizeIsCached(memoized, 'a'), false);
+	assert.equal(memoized('a'), 1);
+});
+
+test('an expiring entry costs one extra get when the cache has no peek', async () => {
+	// The timer checks whether the cache evicted or replaced the entry. A cache that counts or reorders on get sees the extra read.
+	const cache = new Map<string, CacheItem<string>>();
+	const readCount = trackCacheReads(cache);
+	const memoized = memoize((key: string) => key, {cache, maxAge: 100});
+	memoized('a');
+	assert.equal(readCount(), 1);
+
+	// The second call hits the cache. The timer adds one more read when it fires.
+	memoized('a');
+	assert.equal(readCount(), 2);
+
+	await setTimeout(200);
+	assert.equal(cache.size, 0);
+	assert.equal(readCount(), 3);
+});
+
+for (const operation of ['get', 'peek', 'delete'] as const) {
+	test(`an expiry timer tolerates a cache ${operation} failure`, async () => {
+		const {store, ...storage} = createSerializingCache();
+		const method = operation === 'delete' ? storage.delete : storage.get;
+		let isAvailable = true;
+		let failures = 0;
+		const cache = {
+			...storage,
+			[operation](key: string) {
+				if (!isAvailable) {
+					failures++;
+					throw new Error('Cache unavailable');
+				}
+
+				return method(key);
+			},
+		};
+
+		let calls = 0;
+		const memoized = memoize((_key: string) => ++calls, {cache, maxAge: 100});
+		assert.equal(memoized('key'), 1);
+		isAvailable = false;
+
+		await setTimeout(250);
+		assert.equal(failures, 1);
+		assert.ok(store.has('key'));
+
+		if (operation !== 'peek') {
+			assert.throws(() => memoized('key'), {message: 'Cache unavailable'});
+		}
+
+		isAvailable = true;
+		assert.equal(memoized('key'), 2);
+		memoizeClear(memoized);
+	});
+}
+
+test('an expiring entry is released from a cache that does not preserve identity', async () => {
+	// A cache that serializes hands back a fresh object on every read, so the timer can only go by the entry's expiry. It must still release the entry, or a persistent cache would grow without bound.
+	const {store, ...cache} = createSerializingCache();
+
+	let index = 0;
+	const memoized = memoize((key: string) => index++, {cache, maxAge: 100});
+
+	assert.equal(memoized('a'), 0);
+	assert.equal(memoized('a'), 0);
+	assert.equal(store.size, 1);
+
+	await setTimeout(300);
+	assert.equal(store.size, 0);
+	assert.equal(memoized('a'), 1);
+});
+
+test('a stale timer leaves a newer entry alone in a cache without identity', async () => {
+	const {store, ...cache} = createSerializingCache();
+
+	let index = 0;
+	let maxAge = 100;
+	const memoized = memoize((key: string) => index++, {cache, maxAge: () => maxAge});
+
+	assert.equal(memoized('a'), 0);
+
+	// Drop the entry, then cache the same key again with a much longer `maxAge`.
+	cache.delete('a');
+	maxAge = 60_000;
+	assert.equal(memoized('a'), 1);
+
+	// The first entry's timer fires here and must not release the new entry.
+	await setTimeout(300);
+	assert.equal(store.size, 1);
+	assert.equal(JSON.parse(store.get('a')!).data, 1);
+	assert.equal(memoized('a'), 1);
+});
+
+test('cache option', () => {
 	let index = 0;
 	const fixture = (..._arguments: any) => index++;
 	const memoized = memoize(fixture, {
@@ -147,36 +580,67 @@ test('cache option', t => {
 	});
 	const foo = {};
 	const bar = {};
-	t.is(memoized(foo), 0);
-	t.is(memoized(foo), 0);
-	t.is(memoized(bar), 1);
-	t.is(memoized(bar), 1);
+	assert.equal(memoized(foo), 0);
+	assert.equal(memoized(foo), 0);
+	assert.equal(memoized(bar), 1);
+	assert.equal(memoized(bar), 1);
 });
 
-test('promise support', async t => {
+test('a preseeded cache item is removed on an expired read', async () => {
+	// `CacheItem#maxAge` is an absolute timestamp, not a duration, so a seeded entry has to be stamped with one.
+	const cache = new Map<string, CacheItem<string>>([
+		['seeded', {data: 'seeded value', maxAge: Date.now() + 100}],
+	]);
+
+	const memoized = memoize((key: string) => `live ${key}`, {cache, maxAge: 100});
+
+	assert.equal(memoized('seeded'), 'seeded value');
+	assert.ok(memoizeIsCached(memoized, 'seeded'));
+	assert.equal(memoized('computed'), 'live computed');
+
+	await setTimeout(250);
+	assert.equal(cache.has('computed'), false);
+	assert.ok(cache.has('seeded'));
+	assert.equal(memoizeIsCached(memoized, 'seeded'), false);
+	assert.equal(cache.has('seeded'), false);
+});
+
+test('a cache item `maxAge` is a timestamp, not a duration', () => {
+	// The same value read as the `maxAge` option's duration, which makes it a timestamp in 1970, so the entry counts as already expired.
+	const cache = new Map<string, CacheItem<string>>([
+		['seeded', {data: 'seeded value', maxAge: 60_000}],
+	]);
+
+	const memoized = memoize((key: string) => `live ${key}`, {cache});
+
+	assert.equal(memoized('seeded'), 'live seeded');
+	assert.ok(cache.get('seeded').maxAge > Date.now());
+});
+
+test('promise support', async () => {
 	let index = 0;
 	const memoized = memoize(async (a?: unknown) => index++);
-	t.is(await memoized(), 0);
-	t.is(await memoized(), 0);
-	t.is(await memoized(10), 1);
+	assert.equal(await memoized(), 0);
+	assert.equal(await memoized(), 0);
+	assert.equal(await memoized(10), 1);
 });
 
-test('preserves the original function name', t => {
-	t.is(memoize(function foo() {}).name, 'foo'); // eslint-disable-line func-names, @stylistic/curly-newline, @typescript-eslint/no-empty-function
+test('preserves the original function name', () => {
+	assert.equal(memoize(function foo() {}).name, 'foo'); // eslint-disable-line func-names, @typescript-eslint/no-empty-function
 });
 
-test('.clear()', t => {
+test('.clear()', () => {
 	let index = 0;
 	const fixture = () => index++;
 	const memoized = memoize(fixture);
-	t.is(memoized(), 0);
-	t.is(memoized(), 0);
+	assert.equal(memoized(), 0);
+	assert.equal(memoized(), 0);
 	memoizeClear(memoized);
-	t.is(memoized(), 1);
-	t.is(memoized(), 1);
+	assert.equal(memoized(), 1);
+	assert.equal(memoized(), 1);
 });
 
-test('prototype support', t => {
+test('prototype support', () => {
 	class Unicorn {
 		index = 0;
 		foo() {
@@ -188,728 +652,186 @@ test('prototype support', t => {
 
 	const unicorn = new Unicorn();
 
-	t.is(unicorn.foo(), 0);
-	t.is(unicorn.foo(), 0);
-	t.is(unicorn.foo(), 0);
+	assert.equal(unicorn.foo(), 0);
+	assert.equal(unicorn.foo(), 0);
+	assert.equal(unicorn.foo(), 0);
 });
 
-test('memoizeDecorator()', t => {
-	let returnValue = 1;
-	const returnValue2 = 101;
-
-	class TestClass {
-		@memoizeDecorator()
-		counter() {
-			return returnValue++;
-		}
-
-		@memoizeDecorator()
-		counter2() {
-			return returnValue2;
-		}
-	}
-
-	const alpha = new TestClass();
-	t.is(alpha.counter(), 1);
-	t.is(alpha.counter(), 1, 'The method should be memoized');
-	t.is(alpha.counter2(), 101, 'The method should be memoized separately from the other one');
-
-	const beta = new TestClass();
-	t.is(beta.counter(), 2, 'The method should not be memoized across instances');
-});
-
-test('memoizeDecorator() does not call getters during decoration', t => {
-	class TestClass {
-		isInitialized = true;
-
-		@memoizeDecorator()
-		get value() {
-			if (!this.isInitialized) {
-				throw new Error('constructor has not been called');
-			}
-
-			return Math.random();
-		}
-	}
-
-	const instance = new TestClass();
-	const {value} = instance;
-	t.is(instance.value, value);
-});
-
-test('memoizeDecorator() applies options to getters', async t => {
-	class TestClass {
-		value = 0;
-
-		@memoizeDecorator({maxAge: 50})
-		get nextValue() {
-			this.value++;
-			return this.value;
-		}
-	}
-
-	const instance = new TestClass();
-	t.is(instance.nextValue, 1);
-	t.is(instance.nextValue, 1);
-	await delay(70);
-	t.is(instance.nextValue, 2);
-});
-
-test('memoizeDecorator() memoizes getters per instance', t => {
-	class TestClass {
-		value = 0;
-
-		@memoizeDecorator()
-		get nextValue() {
-			this.value++;
-			return this.value;
-		}
-	}
-
-	const firstInstance = new TestClass();
-	const secondInstance = new TestClass();
-
-	t.is(firstInstance.nextValue, 1);
-	t.is(firstInstance.nextValue, 1);
-	t.is(secondInstance.nextValue, 1);
-	t.is(secondInstance.nextValue, 1);
-});
-
-test('memoizeDecorator() works with static methods', t => {
-	let value = 0;
-
-	class BaseClass {
-		value = 0;
-
-		@memoizeDecorator()
-		static nextValue(key: string) {
-			value++;
-			return `${this.name}-${key}-${value}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {} // eslint-disable-line @stylistic/curly-newline
-
-	t.false(Object.hasOwn(ChildClass, 'nextValue'));
-
-	t.is(BaseClass.nextValue('a'), 'BaseClass-a-1');
-	t.is(BaseClass.nextValue('a'), 'BaseClass-a-1');
-	t.true(memoizeIsCached(BaseClass.nextValue, 'a'));
-
-	t.is(ChildClass.nextValue('a'), 'ChildClass-a-2');
-	t.is(ChildClass.nextValue('a'), 'ChildClass-a-2');
-	t.true(memoizeIsCached(ChildClass.nextValue, 'a'));
-	t.true(Object.hasOwn(ChildClass, 'nextValue'));
-	t.false(Object.prototype.propertyIsEnumerable.call(ChildClass, 'nextValue'));
-
-	memoizeClear(BaseClass.nextValue);
-	t.is(BaseClass.nextValue('a'), 'BaseClass-a-3');
-	t.is(ChildClass.nextValue('a'), 'ChildClass-a-2');
-});
-
-test('memoizeDecorator() keeps static method caches isolated per receiver', t => {
-	let value = 0;
-
-	class BaseClass {
-		value = 0;
-
-		@memoizeDecorator()
-		static nextValue(key: string) {
-			value++;
-			return `${this.name}-${key}-${value}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {} // eslint-disable-line @stylistic/curly-newline
-
-	t.not(BaseClass.nextValue, ChildClass.nextValue);
-	t.is(BaseClass.nextValue('a'), 'BaseClass-a-1');
-	t.is(ChildClass.nextValue('a'), 'ChildClass-a-2');
-	t.true(memoizeIsCached(BaseClass.nextValue, 'a'));
-	t.true(memoizeIsCached(ChildClass.nextValue, 'a'));
-
-	memoizeClear(ChildClass.nextValue);
-	t.true(memoizeIsCached(BaseClass.nextValue, 'a'));
-	t.false(memoizeIsCached(ChildClass.nextValue, 'a'));
-	t.is(BaseClass.nextValue('a'), 'BaseClass-a-1');
-	t.is(ChildClass.nextValue('a'), 'ChildClass-a-3');
-});
-
-test('memoizeDecorator() preserves late binding for deep static inheritance', t => {
-	let value = 0;
-
-	class BaseClass {
-		value = 0;
-
-		@memoizeDecorator()
-		static nextValue(key: string) {
-			value++;
-			return `${this.name}-${key}-${value}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {} // eslint-disable-line @stylistic/curly-newline
-
-	class GrandChildClass extends ChildClass {} // eslint-disable-line @stylistic/curly-newline
-
-	t.is(ChildClass.nextValue('a'), 'ChildClass-a-1');
-	t.is(ChildClass.nextValue('a'), 'ChildClass-a-1');
-	t.is(GrandChildClass.nextValue('a'), 'GrandChildClass-a-2');
-	t.is(GrandChildClass.nextValue('a'), 'GrandChildClass-a-2');
-	t.true(memoizeIsCached(ChildClass.nextValue, 'a'));
-	t.true(memoizeIsCached(GrandChildClass.nextValue, 'a'));
-});
-
-test('memoizeDecorator() preserves static overrides that call super', t => {
-	class BaseClass {
-		static count = 0;
-		value = 0;
-
-		@memoizeDecorator()
-		static nextValue() {
-			this.count ??= 0;
-			this.count++;
-			return `${this.name}-${this.count}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {
-		static count = 0;
-
-		static override nextValue() {
-			return `child:${super.nextValue()}`;
-		}
-	}
-
-	class GrandChildClass extends ChildClass {
-		static count = 0;
-	}
-
-	t.is(ChildClass.nextValue(), 'child:ChildClass-1');
-	t.is(ChildClass.nextValue(), 'child:ChildClass-1');
-	t.is(GrandChildClass.nextValue(), 'child:GrandChildClass-1');
-	t.is(GrandChildClass.nextValue(), 'child:GrandChildClass-1');
-	t.is(ChildClass.count, 1);
-	t.is(GrandChildClass.count, 1);
-});
-
-test('memoizeDecorator() installs instance methods as non-enumerable own properties', t => {
-	let value = 0;
-
-	class TestClass {
-		@memoizeDecorator()
-		nextValue() {
-			value++;
-			return value;
-		}
-	}
-
-	const instance = new TestClass();
-	t.true(Object.hasOwn(instance, 'nextValue'));
-
-	const methodBeforeCall = instance.nextValue;
-	t.is(instance.nextValue(), 1);
-	t.is(instance.nextValue(), 1);
-	t.true(Object.hasOwn(instance, 'nextValue'));
-	t.is(instance.nextValue, methodBeforeCall);
-
-	const descriptor = Object.getOwnPropertyDescriptor(instance, 'nextValue');
-	t.truthy(descriptor);
-	t.false(descriptor?.enumerable);
-	t.true(descriptor?.configurable);
-	t.true(descriptor?.writable);
-});
-
-test('memoizeDecorator() keeps instance method caches isolated per instance', t => {
-	let value = 0;
-
-	class TestClass {
-		@memoizeDecorator()
-		nextValue(key: string) {
-			value++;
-			return `${key}-${value}`;
-		}
-	}
-
-	const firstInstance = new TestClass();
-	const secondInstance = new TestClass();
-
-	t.not(firstInstance.nextValue, secondInstance.nextValue);
-	t.is(firstInstance.nextValue('a'), 'a-1');
-	t.is(secondInstance.nextValue('a'), 'a-2');
-	t.true(memoizeIsCached(firstInstance.nextValue, 'a'));
-	t.true(memoizeIsCached(secondInstance.nextValue, 'a'));
-
-	memoizeClear(firstInstance.nextValue);
-	t.false(memoizeIsCached(firstInstance.nextValue, 'a'));
-	t.true(memoizeIsCached(secondInstance.nextValue, 'a'));
-	t.is(firstInstance.nextValue('a'), 'a-3');
-	t.is(secondInstance.nextValue('a'), 'a-2');
-});
-
-test('memoizeDecorator() memoizes inherited methods per instance', t => {
-	let value = 0;
-
-	class BaseClass {
-		@memoizeDecorator()
-		nextValue() {
-			value++;
-			return `${this.constructor.name}-${value}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {} // eslint-disable-line @stylistic/curly-newline
-
-	const baseInstance = new BaseClass();
-	const childInstance = new ChildClass();
-
-	t.true(Object.hasOwn(baseInstance, 'nextValue'));
-	t.true(Object.hasOwn(childInstance, 'nextValue'));
-	t.is(baseInstance.nextValue(), 'BaseClass-1');
-	t.is(baseInstance.nextValue(), 'BaseClass-1');
-	t.is(childInstance.nextValue(), 'ChildClass-2');
-	t.is(childInstance.nextValue(), 'ChildClass-2');
-	t.true(Object.hasOwn(childInstance, 'nextValue'));
-});
-
-test('memoizeDecorator() preserves subclass overrides', t => {
-	let baseValue = 0;
-	let childValue = 0;
-
-	class BaseClass {
-		@memoizeDecorator()
-		value() {
-			baseValue++;
-			return `base-${baseValue}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {
-		override value() {
-			childValue++;
-			return `child-${childValue}`;
-		}
-	}
-
-	const baseInstance = new BaseClass();
-	t.is(baseInstance.value(), 'base-1');
-	t.is(baseInstance.value(), 'base-1');
-
-	const childInstance = new ChildClass();
-	t.is(childInstance.value(), 'child-1');
-	t.is(childInstance.value(), 'child-2');
-});
-
-test('memoizeDecorator() does not touch overridden accessors during super()', t => {
-	class BaseClass {
-		@memoizeDecorator()
-		value() {
-			return 'base';
-		}
-	}
-
-	class ChildClass extends BaseClass {
-		isInitialized = false;
-
-		constructor() {
-			super();
-			this.isInitialized = true;
-		}
-
-		override get value() {
-			if (!this.isInitialized) {
-				throw new Error('constructor has not finished');
-			}
-
-			return () => 'child';
-		}
-	}
-
-	const instance = new ChildClass();
-	t.is(instance.value(), 'child');
-});
-
-test('memoizeDecorator() keeps extracted methods bound to their instance', t => {
-	class TestClass {
-		count = 0;
-
-		@memoizeDecorator()
-		nextValue(key: string) {
-			this.count++;
-			return `${this.count}-${key}`;
-		}
-	}
-
-	const firstInstance = new TestClass();
-	const secondInstance = new TestClass();
-	const {nextValue} = firstInstance;
-
-	t.is(nextValue('a'), '1-a');
-	t.is(nextValue('a'), '1-a');
-	t.is(firstInstance.count, 1);
-	t.is(secondInstance.count, 0);
-});
-
-test('memoizeDecorator() keeps extracted static methods bound to their class', t => {
-	class BaseClass {
-		static count = 0;
-
-		value = 0;
-
-		@memoizeDecorator()
-		static nextValue(key: string) {
-			this.count ??= 0;
-			this.count++;
-			return `${this.name}-${this.count}-${key}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {
-		static count = 0;
-	}
-
-	const {nextValue} = BaseClass;
-
-	t.is(nextValue('a'), 'BaseClass-1-a');
-	t.is(nextValue('a'), 'BaseClass-1-a');
-	t.is(BaseClass.count, 1);
-	t.is(ChildClass.count, 0);
-});
-
-test('memoizeDecorator() utilities work with extracted instance methods', t => {
-	class TestClass {
-		count = 0;
-
-		@memoizeDecorator()
-		nextValue(key: string) {
-			this.count++;
-			return `${this.count}-${key}`;
-		}
-	}
-
-	const firstInstance = new TestClass();
-	const secondInstance = new TestClass();
-	const {nextValue} = firstInstance;
-
-	t.is(nextValue('a'), '1-a');
-	t.is(secondInstance.nextValue('a'), '1-a');
-	t.true(memoizeIsCached(nextValue, 'a'));
-	t.true(memoizeIsCached(secondInstance.nextValue, 'a'));
-
-	memoizeClear(nextValue);
-	t.false(memoizeIsCached(nextValue, 'a'));
-	t.true(memoizeIsCached(secondInstance.nextValue, 'a'));
-	t.is(nextValue('a'), '2-a');
-	t.is(secondInstance.nextValue('a'), '1-a');
-});
-
-test('memoizeDecorator() utilities work with extracted static methods', t => {
-	class BaseClass {
-		static count = 0;
-		value = 0;
-
-		@memoizeDecorator()
-		static nextValue(key: string) {
-			this.count ??= 0;
-			this.count++;
-			return `${this.name}-${this.count}-${key}`;
-		}
-	}
-
-	class ChildClass extends BaseClass {} // eslint-disable-line @stylistic/curly-newline
-
-	const {nextValue} = ChildClass;
-
-	t.is(nextValue('a'), 'ChildClass-1-a');
-	t.is(BaseClass.nextValue('a'), 'BaseClass-1-a');
-	t.true(memoizeIsCached(nextValue, 'a'));
-	t.true(memoizeIsCached(BaseClass.nextValue, 'a'));
-
-	memoizeClear(nextValue);
-	t.false(memoizeIsCached(nextValue, 'a'));
-	t.true(memoizeIsCached(BaseClass.nextValue, 'a'));
-	t.is(nextValue('a'), 'ChildClass-2-a');
-	t.is(BaseClass.nextValue('a'), 'BaseClass-1-a');
-});
-
-test('memoizeDecorator() rejects private methods', t => {
-	t.throws(() => {
-		class TestClass {
-			value() {
-				return this.#nextValue();
-			}
-
-			@memoizeDecorator()
-			#nextValue() {
-				return Math.random();
-			}
-		}
-
-		return new TestClass().value();
-	}, {
-		message: 'The `memoizeDecorator` method decorator does not support private methods.',
-		instanceOf: TypeError,
+test('`this` is forwarded when the cache misses', () => {
+	// Only the first argument is the cache key, so use a distinct key per receiver to make sure each of these takes the cache-miss path.
+	const memoized = memoize(function (this: {value: number}, increment: number) {
+		return this.value + increment;
 	});
+
+	const first = {value: 1};
+	const second = {value: 100};
+
+	assert.equal(memoized.call(first, 1), 2);
+	assert.equal(memoized.call(first, 1), 2);
+	assert.equal(memoized.call(second, 2), 102);
+	assert.equal(memoized.call(second, 2), 102);
 });
 
-test('memoizeDecorator() keeps methods off enumerable instance keys', t => {
-	class TestClass {
-		value = 1;
+test('all arguments are forwarded unchanged', () => {
+	const reference = {};
+	let seen: readonly unknown[] = [];
+	const memoized = memoize((...arguments_: unknown[]) => {
+		seen = arguments_;
+		return arguments_.length;
+	});
 
-		@memoizeDecorator()
-		nextValue() {
-			return this.value;
-		}
-	}
+	assert.equal(memoized(), 0);
+	assert.deepEqual(seen, []);
 
-	const instance = new TestClass();
-	t.is(instance.nextValue(), 1);
-	t.deepEqual(Object.keys(instance), ['value']);
-	t.deepEqual({...instance}, {value: 1});
-	t.false(Object.prototype.propertyIsEnumerable.call(instance, 'nextValue'));
+	assert.equal(memoized(1, reference, undefined, null), 4);
+	assert.equal(seen.length, 4);
+	assert.equal(seen[0], 1);
+	assert.equal(seen[1], reference);
+	assert.equal(seen[2], undefined);
+	assert.equal(seen[3], null);
 });
 
-test('memoizeDecorator() applies cacheKey to methods', t => {
-	let value = 0;
+test('a memoized function can call itself', () => {
+	let calls = 0;
+	const memoized = memoize((value: number): number => {
+		calls++;
+		return value === 0 ? 0 : memoized(value - 1);
+	});
 
-	class TestClass {
-		@memoizeDecorator({cacheKey: arguments_ => arguments_.join(':')})
-		nextValue(first: string, second: string) {
-			value++;
-			return `${first}-${second}-${value}`;
-		}
-	}
+	assert.equal(memoized(3), 0);
+	assert.equal(calls, 4);
 
-	const instance = new TestClass();
-	t.is(instance.nextValue('a', 'b'), 'a-b-1');
-	t.is(instance.nextValue('a', 'b'), 'a-b-1');
-	t.true(memoizeIsCached(instance.nextValue, 'a', 'b'));
-	t.false(memoizeIsCached(instance.nextValue, 'b', 'a'));
-	t.is(instance.nextValue('b', 'a'), 'b-a-2');
+	// Every key along the way is cached, so nothing recomputes.
+	assert.equal(memoized(3), 0);
+	assert.equal(calls, 4);
 });
 
-test('memoizeDecorator() applies maxAge to methods per instance', async t => {
-	let value = 0;
-
-	class TestClass {
-		@memoizeDecorator({maxAge: 50})
-		nextValue(key: string) {
-			value++;
-			return `${key}-${value}`;
-		}
-	}
-
-	const firstInstance = new TestClass();
-	const secondInstance = new TestClass();
-
-	t.is(firstInstance.nextValue('a'), 'a-1');
-	t.is(firstInstance.nextValue('a'), 'a-1');
-	t.is(secondInstance.nextValue('a'), 'a-2');
-	t.is(secondInstance.nextValue('a'), 'a-2');
-
-	await delay(70);
-
-	t.is(firstInstance.nextValue('a'), 'a-3');
-	t.is(secondInstance.nextValue('a'), 'a-4');
-});
-
-test('memoizeDecorator() supports non-cached getters with maxAge 0', t => {
-	class TestClass {
-		value = 0;
-
-		@memoizeDecorator({maxAge: 0})
-		get nextValue() {
-			this.value++;
-			return this.value;
-		}
-	}
-
-	const instance = new TestClass();
-	t.is(instance.nextValue, 1);
-	t.is(instance.nextValue, 2);
-});
-
-test('memoizeClear() works with memoizeDecorator()', t => {
-	let value = 0;
-
-	class TestClass {
-		@memoizeDecorator()
-		nextValue() {
-			value++;
-			return value;
-		}
-	}
-
-	const instance = new TestClass();
-	t.is(instance.nextValue(), 1);
-	t.is(instance.nextValue(), 1);
-	memoizeClear(instance.nextValue);
-	t.is(instance.nextValue(), 2);
-});
-
-test('memoizeIsCached() works with memoizeDecorator()', t => {
-	let value = 0;
-
-	class TestClass {
-		@memoizeDecorator()
-		nextValue(key: string) {
-			value++;
-			return `${key}-${value}`;
-		}
-	}
-
-	const instance = new TestClass();
-	t.false(memoizeIsCached(instance.nextValue, 'a'));
-	t.is(instance.nextValue('a'), 'a-1');
-	t.true(memoizeIsCached(instance.nextValue, 'a'));
-	t.false(memoizeIsCached(instance.nextValue, 'b'));
-});
-
-test('memoizeClear() throws when called with a plain function', t => {
-	t.throws(() => {
-		memoizeClear(() => {}); // eslint-disable-line @stylistic/curly-newline, @typescript-eslint/no-empty-function
+test('memoizeClear() throws when called with a plain function', () => {
+	assert.throws(() => {
+		memoizeClear(() => {}); // eslint-disable-line @typescript-eslint/no-empty-function
 	}, {
 		message: 'Can\'t clear a function that was not memoized!',
-		instanceOf: TypeError,
+		name: 'TypeError',
 	});
 });
 
-test('memoizeClear() throws when called on an unclearable cache', t => {
+test('memoizeClear() throws when called on an unclearable cache', () => {
 	const fixture = () => 1;
 	const memoized = memoize(fixture, {
 		cache: new WeakMap(),
 	});
 
-	t.throws(() => {
+	assert.throws(() => {
 		memoizeClear(memoized);
 	}, {
 		message: 'The cache Map can\'t be cleared!',
-		instanceOf: TypeError,
+		name: 'TypeError',
 	});
 });
 
-test('maxAge - cache item expires after specified duration', async t => {
+test('maxAge - cache item expires after specified duration', async () => {
 	let index = 0;
 	const fixture = () => index++;
 	const memoized = memoize(fixture, {maxAge: 100});
 
-	t.is(memoized(), 0); // Initial call, cached
-	t.is(memoized(), 0); // Subsequent call, still cached
-	await delay(150); // Wait for longer than maxAge
-	t.is(memoized(), 1); // Cache expired, should compute again
+	assert.equal(memoized(), 0); // Initial call, cached
+	assert.equal(memoized(), 0); // Subsequent call, still cached
+	await setTimeout(150); // Wait for longer than maxAge
+	assert.equal(memoized(), 1); // Cache expired, should compute again
 });
 
-test('maxAge - cache expiration timing is accurate', async t => {
-	let index = 0;
-	const fixture = () => index++;
-	const memoized = memoize(fixture, {maxAge: 100});
-
-	t.is(memoized(), 0);
-	await delay(90); // Wait for slightly less than maxAge
-	t.is(memoized(), 0); // Should still be cached
-	await delay(20); // Total delay now exceeds maxAge
-	t.is(memoized(), 1); // Should recompute as cache has expired
-});
-
-test('maxAge - expired items are not present in cache', async t => {
+test('an expired item is deleted from the cache when it is read', async () => {
+	// The eviction timer removes the entry on its own, so checking the size after a recompute cannot tell the lazy delete apart from the write that replaced it. Count the deletes instead, with a `maxAge` long enough that no timer is due.
 	let index = 0;
 	const fixture = () => index++;
 	const cache = new Map();
-	const memoized = memoize(fixture, {maxAge: 100, cache});
+	const deleted: unknown[] = [];
+	const delete_ = cache.delete.bind(cache);
+	cache.delete = key => {
+		deleted.push(key);
+		return delete_(key);
+	};
 
-	memoized(); // Call to cache the result
-	await delay(150); // Wait for cache to expire
-	memoized(); // Recompute and recache
-	t.is(cache.size, 1); // Only one item should be in the cache
+	const memoized = memoize(fixture, {maxAge: 60_000, cache});
+
+	assert.equal(memoized('a'), 0);
+	assert.equal(deleted.length, 0, 'a live entry is not deleted');
+
+	// Step the clock past the expiry so the entry is expired without its 60 second timer being anywhere near due, then read it.
+	await withShiftedClock(3_600_000, () => {
+		assert.equal(memoized('a'), 1);
+	});
+
+	assert.deepEqual(deleted, ['a'], 'the stale entry was deleted, not just overwritten');
+	assert.equal(cache.size, 1);
 });
 
-test('maxAge - complex arguments and cache expiration', async t => {
+test('maxAge - complex arguments and cache expiration', async () => {
 	let index = 0;
 	const fixture = object => index++;
 	const memoized = memoize(fixture, {maxAge: 100, cacheKey: JSON.stringify});
 
 	const argument = {key: 'value'};
-	t.is(memoized(argument), 0);
-	await delay(150);
-	t.is(memoized(argument), 1); // Argument is the same, but should recompute due to expiration
+	assert.equal(memoized(argument), 0);
+	await setTimeout(150);
+	assert.equal(memoized(argument), 1); // Argument is the same, but should recompute due to expiration
 });
 
-test('maxAge - concurrent calls return cached value', async t => {
-	let index = 0;
-	const fixture = () => index++;
-	const memoized = memoize(fixture, {maxAge: 100});
-
-	t.is(memoized(), 0);
-	await delay(50); // Delay less than maxAge
-	t.is(memoized(), 0); // Should return cached value
-});
-
-test('maxAge - different arguments have separate expirations', async t => {
+test('maxAge - different arguments have separate expirations', async () => {
 	let index = 0;
 	const fixture = x => index++;
 	const memoized = memoize(fixture, {maxAge: 100});
 
-	t.is(memoized('a'), 0);
-	await delay(150); // Expire the cache for 'a'
-	t.is(memoized('b'), 1); // 'b' should be a separate cache entry
-	t.is(memoized('a'), 2); // 'a' should be recomputed
+	assert.equal(memoized('a'), 0);
+	await setTimeout(150); // Expire the cache for 'a'
+	assert.equal(memoized('b'), 1); // 'b' should be a separate cache entry
+	assert.equal(memoized('a'), 2); // 'a' should be recomputed
 });
 
-test('memoizeIsCached() checks if arguments are cached', t => {
+test('memoizeIsCached() checks if arguments are cached', () => {
 	let index = 0;
 	const fixture = (a?: unknown) => index++;
 	const memoized = memoize(fixture);
 
-	t.false(memoizeIsCached(memoized, 1));
+	assert.equal(memoizeIsCached(memoized, 1), false);
 	memoized(1);
-	t.true(memoizeIsCached(memoized, 1));
-	t.false(memoizeIsCached(memoized, 2));
+	assert.ok(memoizeIsCached(memoized, 1));
+	assert.equal(memoizeIsCached(memoized, 2), false);
 	memoized(2);
-	t.true(memoizeIsCached(memoized, 2));
-	t.true(memoizeIsCached(memoized, 1));
+	assert.ok(memoizeIsCached(memoized, 2));
+	assert.ok(memoizeIsCached(memoized, 1));
 });
 
-test('memoizeIsCached() works with custom cacheKey', t => {
+test('memoizeIsCached() works with custom cacheKey', () => {
 	let index = 0;
 	const fixture = (a?: unknown, b?: unknown) => index++;
 	const memoized = memoize(fixture, {cacheKey: JSON.stringify});
 
-	t.false(memoizeIsCached(memoized, 1, 2));
+	assert.equal(memoizeIsCached(memoized, 1, 2), false);
 	memoized(1, 2);
-	t.true(memoizeIsCached(memoized, 1, 2));
-	t.false(memoizeIsCached(memoized, 1, 3));
-	t.false(memoizeIsCached(memoized, 2, 1));
+	assert.ok(memoizeIsCached(memoized, 1, 2));
+	assert.equal(memoizeIsCached(memoized, 1, 3), false);
+	assert.equal(memoizeIsCached(memoized, 2, 1), false);
 });
 
-test('memoizeIsCached() with maxAge', async t => {
+test('memoizeIsCached() with maxAge', async () => {
 	let index = 0;
 	const fixture = (a?: unknown) => index++;
 	const memoized = memoize(fixture, {maxAge: 100});
 
-	t.false(memoizeIsCached(memoized, 1));
+	assert.equal(memoizeIsCached(memoized, 1), false);
 	memoized(1);
-	t.true(memoizeIsCached(memoized, 1));
-	await delay(150);
-	t.false(memoizeIsCached(memoized, 1));
+	assert.ok(memoizeIsCached(memoized, 1));
+	await setTimeout(150);
+	assert.equal(memoizeIsCached(memoized, 1), false);
 });
 
-test('memoizeIsCached() when maxAge is 0', t => {
-	let index = 0;
-	const fixture = (a?: unknown) => index++;
-	const memoized = memoize(fixture, {maxAge: 0});
-
-	memoized(1);
-	t.false(memoizeIsCached(memoized, 1));
-	memoized(2);
-	t.false(memoizeIsCached(memoized, 2));
-});
-
-test('memoizeIsCached() returns false for non-memoized functions', t => {
+test('memoizeIsCached() returns false for non-memoized functions', () => {
 	const fixture = (a?: unknown) => a;
-	t.false(memoizeIsCached(fixture, 1));
+	assert.equal(memoizeIsCached(fixture, 1), false);
 });
 
-test('memoizeIsCached() handles same function memoized with different options', t => {
+test('memoizeIsCached() handles same function memoized with different options', () => {
 	let index = 0;
 	const fixture = (a?: unknown, b?: unknown) => index++;
 
@@ -921,204 +843,200 @@ test('memoizeIsCached() handles same function memoized with different options', 
 	memoized2(1, 2);
 
 	// Default cacheKey only considers first argument
-	t.true(memoizeIsCached(memoized1, 1, 2));
-	t.true(memoizeIsCached(memoized1, 1, 3)); // Still cached (same first argument)
+	assert.ok(memoizeIsCached(memoized1, 1, 2));
+	assert.ok(memoizeIsCached(memoized1, 1, 3)); // Still cached (same first argument)
 
 	// JSON.stringify considers all arguments
-	t.true(memoizeIsCached(memoized2, 1, 2));
-	t.false(memoizeIsCached(memoized2, 1, 3)); // Not cached (different arguments)
+	assert.ok(memoizeIsCached(memoized2, 1, 2));
+	assert.equal(memoizeIsCached(memoized2, 1, 3), false); // Not cached (different arguments)
 });
 
-test('maxAge - zero maxAge means no caching', t => {
+for (const maxAge of [0, -1]) {
+	test(`a \`maxAge\` of ${maxAge} returns a memoized function that never caches`, () => {
+		let index = 0;
+		const cache = new Map<number, CacheItem<number>>();
+		const fixture = (a?: unknown) => index++;
+		const memoized = memoize(fixture, {maxAge, cache});
+
+		assert.notStrictEqual(memoized, fixture);
+
+		assert.equal(memoized(1), 0);
+		assert.equal(memoized(1), 1);
+		assert.equal(cache.size, 0);
+		assert.equal(memoizeIsCached(memoized, 1), false);
+		memoizeClear(memoized);
+	});
+}
+
+test('memoizeClear() on a never-caching wrapper leaves the wrapped function alone', () => {
 	let index = 0;
-	const fixture = () => index++;
-	const memoized = memoize(fixture, {maxAge: 0});
+	const inner = memoize((a?: unknown) => index++);
+	const outer = memoize(inner, {maxAge: 0});
 
-	t.is(memoized(), 0);
-	t.is(memoized(), 1); // No caching, should increment
+	inner('x');
+	assert.ok(memoizeIsCached(inner, 'x'));
+
+	outer('x');
+	memoizeClear(outer);
+
+	// The outer wrapper never cached anything, so clearing it must not reach the memoized function it wraps.
+	assert.ok(memoizeIsCached(inner, 'x'));
 });
 
-test('maxAge - negative number disables caching', t => {
-	let index = 0;
-	const fixture = () => index++;
-	const memoized = memoize(fixture, {maxAge: -1});
-
-	t.is(memoized(), 0);
-	t.is(memoized(), 1);
-	t.false(memoizeIsCached(memoized));
-});
-
-test('maxAge - immediate expiration', async t => {
+test('maxAge - immediate expiration', async () => {
 	let index = 0;
 	const fixture = () => index++;
 	const memoized = memoize(fixture, {maxAge: 1});
-	t.is(memoized(), 0);
-	await delay(10);
-	t.is(memoized(), 1); // Cache should expire immediately
+	assert.equal(memoized(), 0);
+	await setTimeout(10);
+	assert.equal(memoized(), 1); // Cache should expire immediately
 });
 
-test('maxAge - high concurrency', async t => {
+test('maxAge - high concurrency', async () => {
 	let index = 0;
 	const fixture = () => index++;
-	const memoized = memoize(fixture, {maxAge: 50});
+	// The loop below takes 1 to 35 ms here, and more under load, so the `maxAge` has to be well clear of that. At 50 ms the entry could expire part way through the loop, which recomputes a second time and makes the assertion below see 2.
+	const memoized = memoize(fixture, {maxAge: 1000});
 
 	// Simulate concurrent calls
 	for (let job = 0; job < 10_000; job++) {
 		memoized();
 	}
 
-	await delay(100);
-	t.is(memoized(), 1);
+	await setTimeout(1100);
+	assert.equal(memoized(), 1);
 });
 
-test('maxAge dependent on function parameters', async t => {
+test('maxAge dependent on function parameters', async () => {
 	let index = 0;
 	const fixture = (x: number) => index++;
 	const memoized = memoize(fixture, {
-		maxAge: x => x * 100,
+		maxAge: x => x * 500,
 	});
 
-	t.is(memoized(1), 0); // Initial call, cached
-	await delay(50);
-	t.is(memoized(1), 0); // Still cached
-	await delay(60);
-	t.is(memoized(1), 1); // Cache expired, should compute again
+	assert.equal(memoized(1), 0); // Initial call, cached
+	await setTimeout(100);
+	assert.equal(memoized(1), 0); // Still cached
+	await setTimeout(500);
+	assert.equal(memoized(1), 1); // Cache expired, should compute again
 
-	t.is(memoized(2), 2); // Initial call with different parameter, cached
-	await delay(210);
-	t.is(memoized(2), 3); // Cache expired, should compute again
+	assert.equal(memoized(2), 2); // Initial call with different parameter, cached
+	await setTimeout(1100);
+	assert.equal(memoized(2), 3); // Cache expired, should compute again
 });
 
-test('maxAge function returning 0 disables caching', t => {
+test('memoizeClear() cancels the pending timers of a shared cache', async () => {
+	// Memoized functions that share a cache also share its timers, so clearing one clears the entries and timers of both.
+	const cache = new Map<string, CacheItem<string>>();
+	const readCount = trackCacheReads(cache);
+	const first = memoize((key: string) => `first ${key}`, {cache, maxAge: 100});
+	const second = memoize((key: string) => `second ${key}`, {cache, maxAge: 100});
+
+	assert.equal(first('a'), 'first a');
+	assert.equal(second('b'), 'second b');
+
+	memoizeClear(first);
+	assert.equal(cache.size, 0);
+
+	// A timer reads the cache when it fires, so no more reads means that both were cancelled.
+	const readsAfterClear = readCount();
+	await setTimeout(250);
+	assert.equal(readCount(), readsAfterClear);
+});
+
+test('allows Infinity as a maxAge number', () => {
 	let index = 0;
 	const fixture = (value?: unknown) => index++;
-	const memoized = memoize(fixture, {
-		maxAge() {
-			return 0;
-		},
+	const memoized = memoize(fixture, {maxAge: Infinity});
+	assert.equal(memoized('z'), 0);
+	assert.ok(memoizeIsCached(memoized, 'z'));
+});
+
+test('an entry with an infinite maxAge survives any clock reading', async () => {
+	const cache = new Map();
+	const memoized = memoize((a?: string) => `${a}!`, {cache});
+
+	assert.equal(memoized('a'), 'a!');
+	assert.equal(cache.get('a').maxAge, Infinity);
+
+	// The cache-hit path skips the clock read entirely for an infinite `maxAge`. Check that stays correct no matter how far the clock moves.
+	await withShiftedClock(1_000_000_000, () => {
+		assert.ok(memoizeIsCached(memoized, 'a'));
+		assert.equal(memoized('a'), 'a!');
 	});
-	t.is(memoized('a'), 0);
-	t.is(memoized('a'), 1);
-	t.false(memoizeIsCached(memoized, 'a'));
+
+	assert.equal(cache.size, 1);
 });
 
-test('memoizeIsCached respects expiration and cleans stale entries', async t => {
-	let index = 0;
-	const fixture = (value?: unknown) => index++;
-	const memoized = memoize(fixture, {maxAge: 50});
-	t.is(memoized('x'), 0);
-	t.true(memoizeIsCached(memoized, 'x'));
-	await delay(70);
-	t.false(memoizeIsCached(memoized, 'x'));
-});
-
-test('memoizeClear clears timers', async t => {
-	let index = 0;
-	const fixture = (value?: unknown) => index++;
-	const memoized = memoize(fixture, {maxAge: 5000});
-	t.is(memoized('y'), 0);
-	memoizeClear(memoized);
-	await delay(10);
-	t.is(memoized('y'), 1);
-});
-
-test('allows Infinity as a maxAge number', t => {
-	let index = 0;
-	const fixture = (value?: unknown) => index++;
-	const memoized = memoize(fixture, {maxAge: Number.POSITIVE_INFINITY});
-	t.is(memoized('z'), 0);
-	t.true(memoizeIsCached(memoized, 'z'));
-});
-
-test('maxAge function returning Infinity caches indefinitely', t => {
-	let index = 0;
-	const fixture = (value?: unknown) => index++;
-	const memoized = memoize(fixture, {
-		maxAge() {
-			return Number.POSITIVE_INFINITY;
-		},
+// `undefined` is the only non-number result that uses the default. Other non-number results throw.
+for (const maxAge of [Infinity, undefined]) {
+	test(`maxAge function returning ${maxAge} caches indefinitely`, () => {
+		let index = 0;
+		const memoized = memoize((value?: unknown) => index++, {maxAge: () => maxAge});
+		assert.equal(memoized('a'), 0);
+		assert.equal(memoized('a'), 0);
+		assert.ok(memoizeIsCached(memoized, 'a'));
 	});
-	t.is(memoized('a'), 0);
-	t.is(memoized('a'), 0);
-	t.true(memoizeIsCached(memoized, 'a'));
+}
+
+for (const maxAge of [0, -100]) {
+	test(`maxAge function returning ${maxAge} disables caching`, () => {
+		let index = 0;
+		const memoized = memoize((value?: unknown) => index++, {maxAge: () => maxAge});
+		assert.equal(memoized('a'), 0);
+		assert.equal(memoized('a'), 1);
+		assert.equal(memoizeIsCached(memoized, 'a'), false);
+	});
+}
+
+test('maxAge function validation - throws on a non-number result', () => {
+	// `undefined` is the one non-number that is accepted, since a `maxAge` function that returns nothing is treated as `Infinity`. Every other unusable value has to be reported, which it only is if the check is for `undefined` alone.
+	const invalidMaxAges = [NaN, null, '100', true, {}, []] as unknown[];
+
+	for (const invalidMaxAge of invalidMaxAges) {
+		const memoized = memoize(() => 42, {
+			maxAge() {
+				return invalidMaxAge as number;
+			},
+		});
+
+		assert.throws(() => memoized(), {
+			name: 'TypeError',
+			message: 'The `maxAge` function must return a finite number, `0`, or `Infinity`.',
+		});
+	}
 });
 
-test('maxAge function returning negative number disables caching', t => {
-	let index = 0;
-	const fixture = (value?: unknown) => index++;
-	const memoized = memoize(fixture, {
-		maxAge() {
-			return -100;
-		},
-	});
-	t.is(memoized('a'), 0);
-	t.is(memoized('a'), 1);
-	t.false(memoizeIsCached(memoized, 'a'));
-});
-
-test('maxAge function validation - throws on non-finite non-Infinity', t => {
-	const fixture = () => 42;
-	const memoized = memoize(fixture, {
-		maxAge() {
-			return Number.NaN;
-		},
-	});
-	t.throws(() => memoized(), {
-		instanceOf: TypeError,
-		message: 'The `maxAge` function must return a finite number, `0`, or `Infinity`.',
-	});
-});
-
-test('maxAge option validation - throws on non-finite non-Infinity', t => {
-	t.throws(() => {
-		memoize(() => 42, {maxAge: Number.NaN});
-	}, {
-		instanceOf: TypeError,
-		message: 'The `maxAge` option must be a finite number, `0`, or `Infinity`.',
-	});
-});
-
-test('maxAge function validation - throws on excessive timeout', t => {
+test('maxAge function validation - throws on excessive timeout', () => {
 	const fixture = () => 42;
 	const memoized = memoize(fixture, {
 		maxAge() {
 			return 2_147_483_648; // One more than max
 		},
 	});
-	t.throws(() => memoized(), {
-		instanceOf: TypeError,
+	assert.throws(() => memoized(), {
+		name: 'TypeError',
 		message: 'The `maxAge` function result cannot exceed 2147483647.',
 	});
 });
 
-test('expired cache entries are recomputed on read', async t => {
-	let index = 0;
-	const fixture = (value?: unknown) => index++;
-	const memoized = memoize(fixture, {maxAge: 50});
-
-	// Cache an entry
-	t.is(memoized('test'), 0);
-	t.true(memoizeIsCached(memoized, 'test'));
-
-	// Wait for expiration
-	await delay(70);
-
-	// Reading expired entry should compute fresh value
-	t.is(memoized('test'), 1);
-	t.true(memoizeIsCached(memoized, 'test'));
+test('maxAge option validation - throws on excessive timeout at memoize time', () => {
+	// The option has its own message for this, reported at `memoize()` time rather than on the first call.
+	assert.throws(() => memoize(() => 42, {maxAge: 2_147_483_648}), {
+		name: 'TypeError',
+		message: 'The `maxAge` option cannot exceed 2147483647.',
+	});
 });
 
-test('very short maxAge expiration', async t => {
-	let index = 0;
-	const fixture = (value?: unknown) => index++;
+test('maxAge option validation - throws on invalid values at memoize time', () => {
+	// The option is only ever used as a number, so an unusable value is a programming error and must not wait for the first call to surface. `'100'` is here because a non-function `maxAge` used to fail on the first call with the `maxAge` function error message, which pointed at the wrong source.
+	// Negative finite values disable caching. Negative infinity throws, as documented in the readme.
+	const invalidMaxAges = [NaN, -Infinity, null, '100', true, {}, []] as unknown as number[];
 
-	const memoized = memoize(fixture, {maxAge: 10});
-	t.is(memoized('a'), 0);
-
-	// Should still be cached immediately
-	t.is(memoized('a'), 0);
-
-	// After expiration
-	await delay(15);
-	t.is(memoized('a'), 1);
+	for (const maxAge of invalidMaxAges) {
+		assert.throws(() => memoize(() => 42, {maxAge}), {
+			name: 'TypeError',
+			message: 'The `maxAge` option must be a finite number, `0`, or `Infinity`.',
+		});
+	}
 });

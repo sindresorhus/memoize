@@ -5,12 +5,23 @@ type Timer = ReturnType<typeof setTimeout>;
 
 const maxTimeoutValue = 2_147_483_647;
 
-const cacheStore = new WeakMap<AnyFunction, CacheLike<unknown, unknown>>();
-const cacheTimerStore = new WeakMap<AnyFunction, Set<Timer>>();
-const cacheKeyStore = new WeakMap<AnyFunction, (arguments_: readonly any[]) => unknown>();
+const cacheStore = new WeakMap<AnyFunction, {
+	cache: CacheLike<unknown, unknown>;
+	getKey: (arguments_: readonly any[]) => unknown;
+}>();
+// Keyed by the cache rather than by the memoized function, so that a pending timer does not keep the memoized function alive. Memoized functions that share a cache also share its timers, which is correct for `memoizeClear()`, since it clears the whole cache.
+const cacheTimerStore = new WeakMap<CacheLike<any, any>, Set<Timer>>();
 
 export type CacheItem<ValueType> = {
 	data: ValueType;
+
+	/**
+	When this entry expires, as an absolute `Date.now()` timestamp, or `Infinity` if it never expires.
+
+	A point in time, unlike the `maxAge` option, which is a duration in milliseconds.
+
+	A `cache` implementation must store and return this value unchanged. One that serializes with `JSON.stringify` must handle `Infinity` itself, since `JSON.stringify` turns it into `null`, and an entry read back with a `null` `maxAge` counts as expired.
+	*/
 	maxAge: number;
 };
 
@@ -19,6 +30,13 @@ export type CacheLike<KeyType, ValueType> = {
 	set: (key: KeyType, value: CacheItem<ValueType>) => void;
 	delete: (key: KeyType) => void;
 	clear?: () => void;
+
+	/**
+	Read an entry for an expiry check without updating cache statistics or recency.
+
+	@example key => storage.get(key)
+	*/
+	peek?: (key: KeyType) => CacheItem<ValueType> | undefined;
 };
 
 export type Options<
@@ -26,24 +44,25 @@ export type Options<
 	CacheKeyType,
 > = {
 	/**
-	Milliseconds until the cache entry expires.
+	Milliseconds until the cache entry expires. A function receives the same arguments as the memoized function and returns the duration.
 
-	If a function is provided, it receives the arguments and must return the max age.
-
-	- `0` or negative values: Do not cache the result
+	- `0` or a negative finite value: Do not cache the result
 	- `Infinity`: Cache indefinitely (no expiration)
 	- Positive finite number: Cache for the specified milliseconds
 
+	A function that returns `undefined` uses the default of `Infinity`. Invalid values such as `NaN`, `-Infinity`, or durations above the `setTimeout` limit of `2147483647` throw.
+
 	@default Infinity
+	@example date => date < new Date() ? Infinity : 60_000
 	*/
-	readonly maxAge?: number | ((...arguments_: Parameters<FunctionToMemoize>) => number);
+	readonly maxAge?: number | ((...arguments_: Parameters<FunctionToMemoize>) => number | undefined);
 
 	/**
-	Determines the cache key for storing the result based on the function arguments. By default, __only the first argument is considered__ and it only works with [primitives](https://developer.mozilla.org/en-US/docs/Glossary/Primitive).
+	Determines the cache key from the function arguments. By default, **only the first argument is considered**, using the same equality as `Map` keys. `NaN` matches itself, and objects and functions match by identity.
 
 	A `cacheKey` function can return any type supported by `Map` (or whatever structure you use in the `cache` option).
 
-	You can have it cache **all** the arguments by value with `JSON.stringify`, if they are compatible:
+	Cache **all** the arguments by value with `JSON.stringify`, if they are compatible:
 
 	```
 	import memoize from 'memoize';
@@ -51,7 +70,7 @@ export type Options<
 	memoize(function_, {cacheKey: JSON.stringify});
 	```
 
-	Or you can use a more full-featured serializer like [serialize-javascript](https://github.com/yahoo/serialize-javascript) to add support for `RegExp`, `Date` and so on.
+	Or use a more full-featured serializer like [serialize-javascript](https://github.com/yahoo/serialize-javascript), which adds support for `RegExp`, `Date`, and so on:
 
 	```
 	import memoize from 'memoize';
@@ -66,7 +85,13 @@ export type Options<
 	readonly cacheKey?: (arguments_: Parameters<FunctionToMemoize>) => CacheKeyType;
 
 	/**
-	Use a different cache storage. Must implement the following methods: `.get(key)`, `.set(key, value)`, `.delete(key)`, and optionally `.clear()`. You could for example use a `WeakMap` instead or [`quick-lru`](https://github.com/sindresorhus/quick-lru) for a LRU cache.
+	Custom storage with synchronous methods. Provide `.get(key)`, `.set(key, value)`, and `.delete(key)`. `.clear()` and `.peek(key)` are optional. Examples include `WeakMap` and [`quick-lru`](https://github.com/sindresorhus/quick-lru).
+
+	Store and return `{data, maxAge}` unchanged. The entry’s `maxAge` is an absolute `Date.now()` timestamp or `Infinity`. Preserve `Infinity` when using JSON, which encodes it as `null` (expired).
+
+	Entries that `memoize()` writes with a finite `maxAge` are deleted by a timer, which reads the entry first to make sure it was not replaced. The timer uses `.peek(key)` when available, so that the read does not change recency or statistics, and otherwise `.get(key)`. It ignores exceptions from the cache. Other expired entries, such as preseeded ones, are deleted when they are read.
+
+	A pending timer keeps the cache and the key in memory until it fires or `memoizeClear()` cancels it, even with a `WeakMap`. Timers do not survive a restart, so for persistent storage, also use the storage’s own expiry mechanism.
 
 	@default new Map()
 	@example new WeakMap()
@@ -83,7 +108,8 @@ function getValidCacheItem<KeyType, ValueType>(
 		return undefined;
 	}
 
-	if (item.maxAge <= Date.now()) {
+	// The `Infinity` check is not needed for correctness. It avoids `Date.now()` for entries that never expire, which is the default, and reading the clock is most of the cost of a cache hit.
+	if (item.maxAge !== Infinity && item.maxAge <= Date.now()) {
 		cache.delete(key);
 		return undefined;
 	}
@@ -91,26 +117,51 @@ function getValidCacheItem<KeyType, ValueType>(
 	return item;
 }
 
-function validateMaxAge(value: number, source: '`maxAge` option' | '`maxAge` function result'): void {
-	if (value === Number.POSITIVE_INFINITY) {
-		return;
+// A `maxAge` function can return `undefined` to use the default of `Infinity`. A default parameter still lets validation reject `null`.
+function validateMaxAge(source: 'option' | 'function result', value = Infinity): number {
+	if (value === Infinity) {
+		return value;
 	}
 
 	if (!Number.isFinite(value)) {
-		if (source === '`maxAge` option') {
-			throw new TypeError('The `maxAge` option must be a finite number, `0`, or `Infinity`.');
-		}
-
-		throw new TypeError('The `maxAge` function must return a finite number, `0`, or `Infinity`.');
+		throw new TypeError(source === 'option'
+			? 'The `maxAge` option must be a finite number, `0`, or `Infinity`.'
+			: 'The `maxAge` function must return a finite number, `0`, or `Infinity`.');
 	}
 
 	if (value > maxTimeoutValue) {
-		if (source === '`maxAge` option') {
-			throw new TypeError(`The \`maxAge\` option cannot exceed ${maxTimeoutValue}.`);
-		}
-
-		throw new TypeError(`The \`maxAge\` function result cannot exceed ${maxTimeoutValue}.`);
+		throw new TypeError(`The \`maxAge\` ${source} cannot exceed ${maxTimeoutValue}.`);
 	}
+
+	return value;
+}
+
+// This must stay outside `memoize()`. Closures created in the same scope share one context, so a timer callback created in there could keep `function_` alive for the whole `maxAge`, and with it the receiver of a decorated method.
+function scheduleEviction<KeyType, ValueType>(
+	cache: CacheLike<KeyType, ValueType>,
+	key: KeyType,
+	expiresIn: number,
+	expiresAt: number,
+): void {
+	const timer: Timer = setTimeout(() => {
+		cacheTimerStore.get(cache)?.delete(timer);
+
+		try {
+			// The entry may have been replaced since this timer was scheduled, so only delete it if it still has the same expiry. Comparing timestamps, rather than the entry itself, also works for caches that serialize entries. Comparing with the expiry, rather than the current time, is not affected by clock changes.
+			const item = cache.peek ? cache.peek(key) : cache.get(key);
+			if (item?.maxAge === expiresAt) {
+				cache.delete(key);
+			}
+		} catch {
+			// A custom cache can throw, and an exception in a timer would crash the process. A later read still removes the expired entry.
+		}
+	}, expiresIn);
+
+	(timer as any).unref?.();
+
+	const timers = cacheTimerStore.get(cache) ?? new Set<Timer>();
+	timers.add(timer);
+	cacheTimerStore.set(cache, timers);
 }
 
 function getPropertyDescriptor(object: WeakKey, property: string | symbol): PropertyDescriptor | undefined {
@@ -123,12 +174,14 @@ function getPropertyDescriptor(object: WeakKey, property: string | symbol): Prop
 		}
 
 		const prototype: unknown = Object.getPrototypeOf(currentObject);
-		currentObject = prototype === null ? undefined : prototype as WeakKey;
+		currentObject = prototype === null ? undefined : prototype;
 	}
 
 	return undefined;
 }
 
+// The options are documented on the `Options` type, which is where they belong, so this block does not repeat each one.
+// eslint-disable-next-line jsdoc/require-param
 /**
 [Memoize](https://en.wikipedia.org/wiki/Memoization) functions - An optimization used to speed up consecutive function calls by caching the result of calls with identical input.
 
@@ -165,18 +218,18 @@ export default function memoize<
 	{
 		cacheKey,
 		cache = new Map(),
-		maxAge,
+		maxAge = Infinity,
 	}: Options<FunctionToMemoize, CacheKeyType> = {},
 ): FunctionToMemoize {
-	if (typeof maxAge === 'number') {
-		validateMaxAge(maxAge, '`maxAge` option');
-		if (maxAge <= 0) {
-			return function_;
-		}
+	// Report an invalid option here rather than on the first call. The result of a `maxAge` function can differ between calls, so it is validated on each cache miss instead.
+	if (typeof maxAge !== 'function') {
+		validateMaxAge('option', maxAge);
 	}
 
+	const getKey = cacheKey ?? ((arguments_: Parameters<FunctionToMemoize>) => arguments_[0] as CacheKeyType);
+
 	const memoized = function (this: any, ...arguments_: Parameters<FunctionToMemoize>): ReturnType<FunctionToMemoize> {
-		const key = cacheKey ? cacheKey(arguments_) : arguments_[0] as CacheKeyType;
+		const key = getKey(arguments_);
 
 		const cacheItem = getValidCacheItem(cache, key);
 		if (cacheItem) {
@@ -185,33 +238,21 @@ export default function memoize<
 
 		const result = function_.apply(this, arguments_) as ReturnType<FunctionToMemoize>;
 
-		const computedMaxAge = typeof maxAge === 'function' ? maxAge(...arguments_) : maxAge;
-		if (computedMaxAge !== undefined && computedMaxAge !== Number.POSITIVE_INFINITY) {
-			validateMaxAge(computedMaxAge, '`maxAge` function result');
-
-			if (computedMaxAge <= 0) {
-				return result; // Do not cache
-			}
+		const expiresIn = typeof maxAge === 'function' ? validateMaxAge('function result', maxAge(...arguments_)) : maxAge;
+		if (expiresIn <= 0) {
+			return result; // Do not cache
 		}
+
+		// The timer finds its entry by this exact timestamp, so calculate it only once. It is `Infinity` when `expiresIn` is.
+		const expiresAt = Date.now() + expiresIn;
 
 		cache.set(key, {
 			data: result,
-			maxAge: (computedMaxAge === undefined || computedMaxAge === Number.POSITIVE_INFINITY)
-				? Number.POSITIVE_INFINITY
-				: Date.now() + computedMaxAge,
+			maxAge: expiresAt,
 		});
 
-		if (computedMaxAge !== undefined && computedMaxAge !== Number.POSITIVE_INFINITY) {
-			const timer = setTimeout(() => {
-				cache.delete(key);
-				cacheTimerStore.get(memoized)?.delete(timer);
-			}, computedMaxAge);
-
-			(timer as any).unref?.();
-
-			const timers = cacheTimerStore.get(memoized) ?? new Set<Timer>();
-			timers.add(timer);
-			cacheTimerStore.set(memoized, timers);
+		if (expiresIn !== Infinity) {
+			scheduleEviction(cache, key, expiresIn, expiresAt);
 		}
 
 		return result;
@@ -221,14 +262,16 @@ export default function memoize<
 		ignoreNonConfigurable: true,
 	});
 
-	cacheStore.set(memoized, cache as CacheLike<unknown, unknown>);
-	cacheKeyStore.set(memoized, (cacheKey ?? ((arguments_: readonly any[]) => arguments_[0])) as (arguments_: readonly any[]) => unknown);
+	cacheStore.set(memoized, {
+		cache: cache as CacheLike<unknown, unknown>,
+		getKey: getKey as (arguments_: readonly any[]) => unknown,
+	});
 
 	return memoized;
 }
 
 /**
-@returns A [decorator](https://github.com/tc39/proposal-decorators) to memoize class methods, static class methods, or getters.
+Return a [decorator](https://github.com/tc39/proposal-decorators) to memoize class methods, static class methods, or getters.
 
 @example
 ```
@@ -259,15 +302,24 @@ class ExampleWithGetter {
 	}
 }
 ```
+
+Supports methods with public names and both public and `#private` getters.
+
+@param options - Same as the options for `memoize()`, except `cache`, which is not supported: each receiver is memoized separately with its own `Map`, as a shared cache would let one instance be served another instance's result.
 */
 export function memoizeDecorator<
 	FunctionToMemoize extends AnyFunction,
 	CacheKeyType,
->(options: Options<FunctionToMemoize, CacheKeyType> = {}) {
+>(options: Omit<Options<FunctionToMemoize, CacheKeyType>, 'cache'> & {cache?: undefined} = {}) {
+	// A decorated member needs a separate cache for each receiver. The type forbids a shared cache, and this check also rejects one from JavaScript.
+	if ((options as {cache?: unknown}).cache !== undefined) {
+		throw new TypeError('The `cache` option is not supported by `memoizeDecorator()`, which memoizes each receiver separately.');
+	}
+
 	function decorator<This, ArgumentsType extends readonly unknown[], ReturnValueType>(
 		target: (this: This, ...arguments_: ArgumentsType) => ReturnValueType,
-		context: ClassMethodDecoratorContext<This, (this: This, ...arguments_: ArgumentsType) => ReturnValueType>,
-	): (this: This, ...arguments_: ArgumentsType) => ReturnValueType;
+		context: ClassMethodDecoratorContext<This, typeof target>,
+	): typeof target;
 	function decorator<This, ReturnValueType>(
 		target: (this: This) => ReturnValueType,
 		context: ClassGetterDecoratorContext<This, ReturnValueType>,
@@ -276,94 +328,86 @@ export function memoizeDecorator<
 		target: AnyFunction,
 		context: ClassMethodDecoratorContext | ClassGetterDecoratorContext,
 	) {
-		if (context.kind === 'method') {
-			if (context.private) {
-				throw new TypeError('The `memoizeDecorator` method decorator does not support private methods.');
-			}
-
-			const memoizedMethods = new WeakMap<WeakKey, FunctionToMemoize>();
-
-			const getMemoizedMethod = (receiver: WeakKey): FunctionToMemoize => {
-				let memoizedMethod = memoizedMethods.get(receiver);
-				if (!memoizedMethod) {
-					memoizedMethod = memoize(target.bind(receiver) as FunctionToMemoize, options);
-					memoizedMethods.set(receiver, memoizedMethod);
-				}
-
-				return memoizedMethod;
-			};
-
-			const installMethod = (receiver: Record<string | symbol, unknown>, method: FunctionToMemoize): FunctionToMemoize => {
-				Object.defineProperty(receiver, context.name, {
-					configurable: true,
-					enumerable: false,
-					value: method,
-					writable: true,
-				});
-
-				return method;
-			};
-
-			const installStaticMethodGetter = (receiver: Record<string | symbol, unknown> & WeakKey): void => {
-				Object.defineProperty(receiver, context.name, {
-					configurable: true,
-					enumerable: false,
-					get() {
-						const currentReceiver = this as Record<string | symbol, unknown> & WeakKey;
-						if (currentReceiver !== receiver) {
-							const currentPrototype: unknown = Object.getPrototypeOf(currentReceiver);
-							if (
-								currentPrototype === receiver
-								&& !Object.hasOwn(currentReceiver, context.name)
-							) {
-								installStaticMethodGetter(currentReceiver);
-							}
-						}
-
-						return getMemoizedMethod(currentReceiver);
-					},
-				});
-			};
-
-			const decoratedMethod = function (this: WeakKey, ...arguments_: Parameters<FunctionToMemoize>): ReturnType<FunctionToMemoize> {
-				return getMemoizedMethod(this)(...arguments_) as ReturnType<FunctionToMemoize>;
-			} as FunctionToMemoize;
-
-			mimicFunction(decoratedMethod, target, {
-				ignoreNonConfigurable: true,
-			});
-
-			if (context.static) {
-				context.addInitializer(function () {
-					installStaticMethodGetter(this as Record<string | symbol, unknown> & WeakKey);
-				});
-			} else {
-				context.addInitializer(function () {
-					const receiver = this as Record<string | symbol, unknown> & WeakKey;
-					// Checking the descriptor avoids invoking an overriding accessor while `super()` is still running.
-					const descriptor = getPropertyDescriptor(Object.getPrototypeOf(receiver) as WeakKey, context.name);
-					if (descriptor?.value !== decoratedMethod) {
-						return;
-					}
-
-					installMethod(receiver, getMemoizedMethod(receiver));
-				});
-			}
-
-			return decoratedMethod;
+		// The types only allow methods and getters, but JavaScript can apply the decorator to any class member. Read `kind` as a plain string so the error can name it.
+		const kind = context.kind as string;
+		if (kind !== 'method' && kind !== 'getter') {
+			throw new TypeError(`The \`memoizeDecorator\` method decorator only supports methods and getters, but was applied to \`${kind}\`.`);
 		}
 
-		const memoizedGetters = new WeakMap<WeakKey, () => ReturnType<FunctionToMemoize>>();
+		if (context.kind === 'method' && context.private) {
+			throw new TypeError('The `memoizeDecorator` method decorator does not support private methods.');
+		}
 
-		return function (this: unknown) {
-			let memoizedGetter = memoizedGetters.get(this as WeakKey);
-			if (!memoizedGetter) {
-				memoizedGetter = memoize(() => target.call(this) as ReturnType<FunctionToMemoize>, options as Options<() => ReturnType<FunctionToMemoize>, CacheKeyType>);
-				memoizedGetters.set(this as WeakKey, memoizedGetter);
+		const memoizedFunctions = new WeakMap<WeakKey, FunctionToMemoize>();
+
+		const getMemoized = (receiver: WeakKey): FunctionToMemoize => {
+			let memoized = memoizedFunctions.get(receiver);
+			if (!memoized) {
+				memoized = memoize(target.bind(receiver) as FunctionToMemoize, options);
+				// `Function#bind` renames the function to `bound <name>`, and `memoize()` copies that name, so restore the original.
+				Object.defineProperty(memoized, 'name', {value: target.name, configurable: true});
+				memoizedFunctions.set(receiver, memoized);
 			}
 
-			return memoizedGetter();
+			return memoized;
 		};
+
+		if (context.kind === 'getter') {
+			return function (this: WeakKey) {
+				return getMemoized(this)();
+			};
+		}
+
+		// Subclasses inherit static methods, so this is a getter that gives each class its own memoized method.
+		const installStaticMethodGetter = (receiver: Record<PropertyKey, unknown>): void => {
+			Object.defineProperty(receiver, context.name, {
+				configurable: true,
+				enumerable: false,
+				get() {
+					const currentReceiver = this as Record<PropertyKey, unknown>;
+					if (
+						currentReceiver !== receiver
+						&& Object.getPrototypeOf(currentReceiver) === receiver
+						&& !Object.hasOwn(currentReceiver, context.name)
+					) {
+						installStaticMethodGetter(currentReceiver);
+					}
+
+					return getMemoized(currentReceiver);
+				},
+			});
+		};
+
+		const decoratedMethod = function (this: WeakKey, ...arguments_: Parameters<FunctionToMemoize>): ReturnType<FunctionToMemoize> {
+			return getMemoized(this)(...arguments_) as ReturnType<FunctionToMemoize>;
+		} as FunctionToMemoize;
+
+		mimicFunction(decoratedMethod, target, {
+			ignoreNonConfigurable: true,
+		});
+
+		context.addInitializer(function () {
+			const receiver = this as Record<PropertyKey, unknown>;
+			// Checking the descriptor preserves outer decorators and avoids invoking an overriding accessor while `super()` is still running.
+			const lookupStart = context.static ? receiver : Object.getPrototypeOf(receiver) as WeakKey;
+			const descriptor = getPropertyDescriptor(lookupStart, context.name);
+			if (descriptor?.value !== decoratedMethod) {
+				return;
+			}
+
+			if (context.static) {
+				installStaticMethodGetter(receiver);
+			} else {
+				Object.defineProperty(receiver, context.name, {
+					configurable: true,
+					enumerable: false,
+					value: getMemoized(receiver),
+					writable: true,
+				});
+			}
+		});
+
+		return decoratedMethod;
 	}
 
 	return decorator;
@@ -375,22 +419,24 @@ Clear all cached data of a memoized function.
 @param function_ - The memoized function.
 */
 export function memoizeClear(function_: AnyFunction): void {
-	const cache = cacheStore.get(function_);
-	if (!cache) {
+	const entry = cacheStore.get(function_);
+	if (!entry) {
 		throw new TypeError('Can\'t clear a function that was not memoized!');
 	}
 
+	const {cache} = entry;
 	if (typeof cache.clear !== 'function') {
 		throw new TypeError('The cache Map can\'t be cleared!');
 	}
 
+	// Clear the cache first. If it throws, the entries that remain still need their timers.
 	cache.clear();
 
-	for (const timer of cacheTimerStore.get(function_) ?? []) {
+	for (const timer of cacheTimerStore.get(cache) ?? []) {
 		clearTimeout(timer);
 	}
 
-	cacheTimerStore.delete(function_);
+	cacheTimerStore.delete(cache);
 }
 
 /**
@@ -416,18 +462,18 @@ memoizeIsCached(expensive, 3, 4);
 //=> false
 ```
 */
+// `memoizeIsCached` is public API and cannot be renamed to satisfy a linter.
+// eslint-disable-next-line unicorn/consistent-boolean-name
 export function memoizeIsCached<FunctionToMemoize extends AnyFunction>(
 	function_: FunctionToMemoize,
 	...arguments_: Parameters<FunctionToMemoize>
 ): boolean {
-	const cacheKey = cacheKeyStore.get(function_);
-	if (!cacheKey) {
+	const entry = cacheStore.get(function_);
+	if (!entry) {
 		return false;
 	}
 
-	const cache = cacheStore.get(function_)!;
-
-	const key = cacheKey(arguments_);
-	const item = getValidCacheItem(cache, key);
+	const {getKey, cache} = entry;
+	const item = getValidCacheItem(cache, getKey(arguments_));
 	return item !== undefined;
 }
