@@ -1,6 +1,6 @@
 {
 	"name": "memoize",
-	"version": "11.0.0",
+	"version": "12.0.0",
 	"description": "Memoize functions - An optimization used to speed up consecutive function calls by caching the result of calls with identical input",
 	"license": "MIT",
 	"repository": "sindresorhus/memoize",
